@@ -3,7 +3,9 @@ RAVIX Speech Assistant - High Performance Local Bridge Server
 Port: 17842 (127.0.0.1)
 Connects Browser Extension <-> AI Agents (Antigravity, Claude, Cursor) <-> Local Workflows
 """
-import argparse
+import argparse, sys
+from functools import partial
+print = partial(print, file=sys.stderr)
 import glob
 import json
 import os
@@ -22,7 +24,7 @@ BASE_DATA = Path(os.environ.get('SPEECH_BRIDGE_DATA', str(Path(__file__).resolve
 BASE_DATA.mkdir(parents=True, exist_ok=True)
 DB_PATH = BASE_DATA / 'jobs.sqlite3'
 TOKEN_FILE = BASE_DATA / 'pairing-token.txt'
-DOWNLOADS_DIR = Path(os.environ.get('USERPROFILE', 'C:/Users/ranja')) / 'Downloads'
+DOWNLOADS_DIR = Path.home() / 'Downloads'
 
 if not TOKEN_FILE.exists():
     TOKEN_FILE.write_text(secrets.token_urlsafe(32), encoding='utf-8')
@@ -111,6 +113,16 @@ class BridgeHandler(BaseHTTPRequestHandler):
         body = self.rfile.read(length).decode('utf-8', errors='replace')
         return json.loads(body)
 
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        origin = self.headers.get("Origin", "")
+        host = self.headers.get("Host", "").split(":")[0]
+        if host not in ("127.0.0.1", "localhost") or (origin and not origin.startswith("chrome-extension://")):
+            self.send_error(403)
+            return False
+        return True
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
@@ -136,7 +148,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 conn.close()
             return self.reply_json(200, {
                 'ok': True,
-                'extension_connected': (time.time() - LATEST_CLIENT_STATE['last_seen']) < 5.0,
+                'extension_connected': (time.time() - LATEST_CLIENT_STATE['last_seen']) < 15.0,
                 'client': LATEST_CLIENT_STATE,
                 'jobs': rows
             })
@@ -201,6 +213,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return self.reply_json(400, {'ok': False, 'error': f'Invalid JSON: {str(e)}'})
 
         # Heartbeat from browser content script / extension
+        if path == '/client/presence':
+            LATEST_CLIENT_STATE.update(online=True,last_seen=time.time(),url=body.get('url',''),working=body.get('working',False))
+            return self.reply_json(200, {'ok':True})
         if path == '/client/heartbeat':
             LATEST_CLIENT_STATE['online'] = True
             LATEST_CLIENT_STATE['last_seen'] = time.time()
@@ -212,6 +227,29 @@ class BridgeHandler(BaseHTTPRequestHandler):
             LATEST_CLIENT_STATE['isGenerating'] = body.get('isGenerating', False)
             LATEST_CLIENT_STATE['canDownload'] = body.get('canDownload', False)
             return self.reply_json(200, {'ok': True, 'acknowledged': True})
+
+        if path == '/recover_job':
+            conn = get_db()
+            try:
+                with conn:
+                    row = conn.execute("SELECT state FROM jobs WHERE id=?", (body.get('job_id'),)).fetchone()
+                    if not row:
+                        return self.reply_json(404, {'ok':False, 'error':'Unknown job'})
+                    if row['state'] in ('queued','dispatched','running'):
+                        conn.execute("UPDATE jobs SET state='needs_review', updated=? WHERE id=?", (time.time(),body['job_id']))
+            finally:
+                conn.close()
+            return self.reply_json(200, {'ok':True, 'remote_outcome':'unknown', 'automatic_retry':False, 'message':'Receipt marked for review. Inspect the original tab. Use a fresh dialog for different work.'})
+
+        if path == '/reset_pending':
+            conn = get_db()
+            try:
+                with conn:
+                    cursor = conn.execute("UPDATE jobs SET state='cancelled', updated=? WHERE state='queued'", (time.time(),))
+                    count = cursor.rowcount
+            finally:
+                conn.close()
+            return self.reply_json(200, {'ok': True, 'cleared': count, 'message': 'Pending jobs cleared. Inspect running jobs before retrying.'})
 
         if path == '/enqueue':
             action = body.get('action')

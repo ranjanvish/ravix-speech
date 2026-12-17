@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "RAVIX Speech",
-  "version": "10.0.144",
-  "description": "Plan speech, inspect Google AI Studio, multi-speaker screenplay automation & verified downloads with RAVIX Speech.",
+  "version": "10.0.145",
+  "description": "Plan speech, inspect Google AI Studio, multi-speaker screenplay automation & verified downloads.",
   "permissions": [
     "storage",
     "tabs",
@@ -19,7 +19,7 @@
     "http://127.0.0.1:17841/*"
   ],
   "action": {
-    "default_title": "RAVIX Speech",
+    "default_title": "Google Speech Generation",
     "default_icon": {
       "16": "icons/icon-16.png",
       "32": "icons/icon-32.png",
@@ -31,6 +31,16 @@
     "service_worker": "background.js"
   },
   "content_scripts": [
+    {
+      "matches": [
+        "https://aistudio.google.com/generate-speech*"
+      ],
+      "js": [
+        "audio-hook.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
     {
       "matches": [
         "https://aistudio.google.com/*"

@@ -28,7 +28,7 @@ tmp_path = archive_path.with_suffix('.zip.tmp')
 try:
     with zipfile.ZipFile(tmp_path, 'w', zipfile.ZIP_DEFLATED) as archive:
         for item in sorted(root.rglob('*')):
-            if item.is_file() and '__pycache__' not in item.parts:
+            if item.is_file() and not set(item.parts) & {'.git','__pycache__','runtime','speech-bridge-data','state'} and item.suffix not in ('.pyc','.sqlite3','.log','.zip') and item.name != 'pairing-token.txt':
                 archive.write(item, Path(root.name) / item.relative_to(root))
     tmp_path.replace(archive_path)
     import shutil

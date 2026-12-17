@@ -7,15 +7,16 @@
 const BRIDGE_URL = "http://127.0.0.1:17842";
 let isProcessingJob = false;
 let pairingToken = "";
+let lastScan = 0;
 
 // Keep service worker awake with alarms and intervals
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.alarms.create("speech_bridge_heartbeat", { periodInMinutes: 0.25 });
+  chrome.alarms.create("speech_bridge_heartbeat", { periodInMinutes: 1 });
   pollBridge();
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  chrome.alarms.create("speech_bridge_heartbeat", { periodInMinutes: 0.25 });
+  chrome.alarms.create("speech_bridge_heartbeat", { periodInMinutes: 1 });
   pollBridge();
 });
 
@@ -37,11 +38,10 @@ async function findAIStudioTab() {
   if (speechTabs.length > 1) {
     const activeSpeech = speechTabs.filter(t => t.active);
     if (activeSpeech.length === 1) return activeSpeech[0];
-    return null;
+    return speechTabs[0];
   }
   if (speechTabs.length === 1) return speechTabs[0];
-  const active = tabs.find(t => t.active);
-  return active || tabs[0];
+  return null;
 }
 
 async function ensureAIStudioTab() {
@@ -53,15 +53,18 @@ async function ensureAIStudioTab() {
   }
   if (candidates.length === 1) return candidates[0];
 
-  console.log("[RAVIX Background] No AI Studio tab found. Creating new tab automatically...");
+  return createSpeechTab();
+}
+
+async function createSpeechTab() {
   let tab = await chrome.tabs.create({
     url: "https://aistudio.google.com/generate-speech?model=gemini-3.8-flash-tts",
-    active: true
+    active: false
   });
   const deadline = Date.now() + 30000;
   while (Date.now() < deadline) {
     try {
-      const scan = await chrome.tabs.sendMessage(tab.id, {action:'scan'});
+      const scan = await sendToSpeechTab(tab.id, {action:'scan'});
       if (scan?.ok && ['landing','editor','welcome_terms'].includes(scan.phase)) return await chrome.tabs.get(tab.id);
     } catch (_) { /* Content script or page may still be loading. */ }
     await new Promise(r => setTimeout(r, 100));
@@ -70,7 +73,7 @@ async function ensureAIStudioTab() {
 }
 
 async function recoverEmptySpeechTab(tab) {
-  const before = await chrome.tabs.sendMessage(tab.id, {action:'recovery_check'});
+  const before = await sendToSpeechTab(tab.id, {action:'recovery_check'});
   if (!before?.ok || !before.safeToRefresh) return {ok:false, error:before?.reason || 'Cannot verify a safe refresh state.', check:before || null};
   let navigationComplete;
   const navigated = new Promise(resolve => {
@@ -92,13 +95,30 @@ async function recoverEmptySpeechTab(tab) {
     const current = await chrome.tabs.get(tab.id);
     if (current.status !== 'complete') continue;
     try {
-      const scan = await chrome.tabs.sendMessage(tab.id, {action:'scan'});
+      const scan = await sendToSpeechTab(tab.id, {action:'scan'});
       if (scan?.ok && ['landing','editor'].includes(scan.phase) && /\/generate-speech(?:[/?#]|$)/.test(scan.url || '')) {
         return {ok:true, message:'Refreshed the empty speech page once; scan before editing.', scan};
       }
     } catch (_) { /* Page may still be loading. */ }
   }
   return {ok:false, error:'Refresh outcome is uncertain; inspect the page before retrying.'};
+}
+
+function bridgeFetch(url, options) {
+  return fetch(url, {...options, signal: AbortSignal.timeout(10000)});
+}
+
+async function sendToSpeechTab(tabId, message) {
+  const timeout = message.action === 'scan' ? 10000 : 180000;
+  let timer;
+  try {
+    return await Promise.race([
+      chrome.tabs.sendMessage(tabId, message),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Page response timed out. Outcome unknown; inspect this tab before retrying.')), timeout); })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function pollBridge() {
@@ -108,7 +128,7 @@ async function pollBridge() {
   try {
     // 1. Initial Handshake if token missing
     if (!pairingToken) {
-      const hRes = await fetch(`${BRIDGE_URL}/handshake`, { method: "GET" });
+      const hRes = await bridgeFetch(`${BRIDGE_URL}/handshake`, { method: "GET" });
       if (hRes.ok) {
         const hData = await hRes.json();
         pairingToken = hData.token || "";
@@ -116,20 +136,21 @@ async function pollBridge() {
     }
 
     let tab = await findAIStudioTab();
-    if (tab && tab.id) {
+    if (tab?.id && !tab.discarded && tab.status === 'complete' && Date.now() - lastScan >= 4000) {
+      lastScan = Date.now();
       // Send heartbeat with tab status
       try {
         let tabScan = null;
         try {
-          tabScan = await chrome.tabs.sendMessage(tab.id, { action: "scan" });
+          tabScan = await sendToSpeechTab(tab.id, { action: "scan" });
         } catch (missingCS) {
           await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] }).catch(() => {});
           await new Promise(r => setTimeout(r, 300));
-          tabScan = await chrome.tabs.sendMessage(tab.id, { action: "scan" }).catch(() => null);
+          tabScan = await sendToSpeechTab(tab.id, { action: "scan" }).catch(() => null);
         }
 
         if (tabScan) {
-          await fetch(`${BRIDGE_URL}/client/heartbeat`, {
+          await bridgeFetch(`${BRIDGE_URL}/client/heartbeat`, {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
@@ -152,13 +173,14 @@ async function pollBridge() {
     }
 
     // 2. Poll for queued jobs
-    const nextRes = await fetch(`${BRIDGE_URL}/next`, {
+    const nextRes = await bridgeFetch(`${BRIDGE_URL}/next`, {
       method: "GET",
       headers: {
         "Authorization": pairingToken ? `Bearer ${pairingToken}` : ""
       }
     });
 
+    if (nextRes.status === 401 || nextRes.status === 403) pairingToken = "";
     if (!nextRes.ok) return;
     const nextData = await nextRes.json();
     if (!nextData || !nextData.job) return;
@@ -172,11 +194,10 @@ async function pollBridge() {
       const existing = await chrome.tabs.query({url:'https://aistudio.google.com/generate-speech*'});
       if (existing.length > 1) result = {ok:false,error:'Multiple speech tabs exist; select the intended one before continuing.'};
       else {
-        const speech = existing[0] || await chrome.tabs.create({url:'https://aistudio.google.com/generate-speech?model=gemini-3.8-flash-tts',active:true});
-        if (existing[0]) await chrome.tabs.update(speech.id,{active:true});
+        const speech = existing[0] || await chrome.tabs.create({url:'https://aistudio.google.com/generate-speech?model=gemini-3.8-flash-tts',active:false});
         result = {ok:true,tabId:speech.id,message:'Speech tab selected; scan after the page finishes loading.'};
       }
-      await fetch(`${BRIDGE_URL}/result`, {method:'POST',headers:{'Content-Type':'application/json','Authorization':pairingToken ? `Bearer ${pairingToken}` : ''},body:JSON.stringify({id:job.id,result})});
+      await bridgeFetch(`${BRIDGE_URL}/result`, {method:'POST',headers:{'Content-Type':'application/json','Authorization':pairingToken ? `Bearer ${pairingToken}` : ''},body:JSON.stringify({id:job.id,result})});
       return;
     }
 
@@ -185,7 +206,7 @@ async function pollBridge() {
         if (!tab?.id) throw new Error('No unambiguous AI Studio tab is selected.');
         result = await recoverEmptySpeechTab(tab);
       } catch (e) { result = {ok:false,error:String(e.message || e)}; }
-      await fetch(`${BRIDGE_URL}/result`, {method:'POST',headers:{'Content-Type':'application/json','Authorization':pairingToken ? `Bearer ${pairingToken}` : ''},body:JSON.stringify({id:job.id,result})});
+      await bridgeFetch(`${BRIDGE_URL}/result`, {method:'POST',headers:{'Content-Type':'application/json','Authorization':pairingToken ? `Bearer ${pairingToken}` : ''},body:JSON.stringify({id:job.id,result})});
       return;
     }
 
@@ -193,7 +214,7 @@ async function pollBridge() {
       const allTabs = await chrome.tabs.query({});
       const aiTabs = allTabs.filter(t => t.url && t.url.includes('aistudio.google.com')).map(t => ({ id: t.id, title: t.title, url: t.url, active: t.active, windowId: t.windowId }));
       result = { ok: true, tabs: aiTabs, totalTabs: allTabs.length };
-      await fetch(`${BRIDGE_URL}/result`, {
+      await bridgeFetch(`${BRIDGE_URL}/result`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "Authorization": pairingToken ? `Bearer ${pairingToken}` : "" },
         body: JSON.stringify({ id: job.id, result })
@@ -204,7 +225,7 @@ async function pollBridge() {
 
     if (job.action === 'reload_extension') {
       console.log("[RAVIX Background] Self-reloading extension from disk...");
-      await fetch(`${BRIDGE_URL}/result`, {
+      await bridgeFetch(`${BRIDGE_URL}/result`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "Authorization": pairingToken ? `Bearer ${pairingToken}` : "" },
         body: JSON.stringify({ id: job.id, result: { ok: true, message: "Reloading" } })
@@ -224,7 +245,7 @@ async function pollBridge() {
         } catch (e) {}
       }
       result = { ok: true, message: "Tab reloaded and script injected" };
-      await fetch(`${BRIDGE_URL}/result`, {
+      await bridgeFetch(`${BRIDGE_URL}/result`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "Authorization": pairingToken ? `Bearer ${pairingToken}` : "" },
         body: JSON.stringify({ id: job.id, result })
@@ -241,7 +262,7 @@ async function pollBridge() {
       } else {
         result = { ok: false, error: "No active tab" };
       }
-      await fetch(`${BRIDGE_URL}/result`, {
+      await bridgeFetch(`${BRIDGE_URL}/result`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "Authorization": pairingToken ? `Bearer ${pairingToken}` : "" },
         body: JSON.stringify({ id: job.id, result })
@@ -252,7 +273,12 @@ async function pollBridge() {
 
     try {
       const speechActions = new Set(['setup_screenplay','setup_and_run','run','get_audio','download','generate_screenplay','configure_voice','continue_welcome']);
-      if (speechActions.has(job.action) && (!tab?.url || new URL(tab.url).pathname !== '/generate-speech')) {
+      if (job.payload?.fresh_dialog && ['setup_screenplay','setup_and_run'].includes(job.action)) {
+        tab = await createSpeechTab();
+      } else if (Number.isInteger(job.payload?.tab_id)) {
+        tab = await chrome.tabs.get(job.payload.tab_id);
+        if (new URL(tab.url).origin !== 'https://aistudio.google.com' || new URL(tab.url).pathname !== '/generate-speech') throw Error('Speech tab changed');
+      } else if (speechActions.has(job.action) && (!tab?.url || new URL(tab.url).pathname !== '/generate-speech')) {
         tab = await ensureAIStudioTab();
       } else if (!tab) {
         console.log("[RAVIX Background] Ensuring AI Studio tab is open for job...");
@@ -272,7 +298,7 @@ async function pollBridge() {
       } else {
         // Forward action directly to tab content script with dynamic auto-recovery
         try {
-          result = await chrome.tabs.sendMessage(tab.id, {
+          result = await sendToSpeechTab(tab.id, {
             action: job.action,
             payload: job.payload || {}
           });
@@ -281,13 +307,14 @@ async function pollBridge() {
         }
       }
 
+      if (result && typeof result === "object") {result.tabId = tab.id;result.backgroundAtCompletion = !(await chrome.tabs.get(tab.id)).active;}
       if (!result) {
         result = { ok: false, error: "Empty response from AI Studio tab" };
       }
       if (job.action === 'setup_screenplay' && !result.ok && /Speech editor not verified|Voice catalog search unavailable/i.test(result.error || '')) {
         const recovery = await recoverEmptySpeechTab(tab);
         if (recovery.ok) {
-          result = await chrome.tabs.sendMessage(tab.id, {action:'setup_screenplay', payload:job.payload || {}});
+          result = await sendToSpeechTab(tab.id, {action:'setup_screenplay', payload:job.payload || {}});
           result.recovery = {refreshedOnce:true, message:'The verified empty speech page was refreshed once and setup was retried.'};
         } else {
           result.recovery = {refreshedOnce:false, message:recovery.error, check:recovery.check || null};
@@ -312,7 +339,7 @@ async function pollBridge() {
     }
 
     // 3. Post result back to bridge
-    await fetch(`${BRIDGE_URL}/result`, {
+    await bridgeFetch(`${BRIDGE_URL}/result`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -345,3 +372,14 @@ chrome.downloads.onChanged.addListener(delta => {
     });
   }
 });
+
+let presenceBusy = false;
+async function presenceHeartbeat() {
+ if(presenceBusy)return;
+ presenceBusy=true;
+ try{
+  const tab=await findAIStudioTab();
+  if(tab && !tab.discarded)await bridgeFetch(BRIDGE_URL+'/client/presence',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:tab.url,working:isProcessingJob})});
+ }catch(_){}finally{presenceBusy=false;}
+}
+setInterval(presenceHeartbeat,3000);

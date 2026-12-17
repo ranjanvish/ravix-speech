@@ -1,9 +1,20 @@
+## Standalone Windows x64 · v10.0.145
+
+[Download RAVIX-Speech with MCP and runtime](https://github.com/ranjanvish/ravix-speech/releases/download/v10.0.145/RAVIX-Speech-Windows.zip) · [Release checksums](https://github.com/ranjanvish/ravix-speech/releases/tag/v10.0.145)
+
+1. Extract the entire ZIP to a permanent folder. Run Setup.cmd. No RAVIX Pro, separate Python or Node installation required.
+2. In chrome://extensions or edge://extensions enable Developer mode, choose Load unpacked and select the extracted folder containing manifest.json. Disable duplicate extensions. Sign in and open https://aistudio.google.com/generate-speech.
+3. Merge the generated codex.local.toml entry into your Codex config or mcp.local.json entry into a local stdio MCP client. Restart the client. Keep one server per tool on port 17842. The listener ends with the client.
+4. Ask your agent to call ravix_speech with action guide, then status. Available actions include scan, plan_dialogue, configure_voice, setup_screenplay, setup_and_run, get_audio, download, recover_job. Check job results before retrying, especially for paid requests and edits.
+
+The repository URL is a download page. Cloud-only agents need a local execution connection. Never expose this port publicly. Only grant trusted agents access. Jobs and media can persist under %LOCALAPPDATA%\RAVIX-speech. Use the release ZIP for the bundled runtime. Older hub instructions below apply to legacy setups.
+
 <p align="center">
   <img src="assets/banner.png" alt="RAVIX Speech Banner" width="100%">
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v10.0.144-blue?style=for-the-badge" alt="Version">
+  <img src="https://img.shields.io/badge/version-v10.0.145-blue?style=for-the-badge" alt="Version">
   <img src="https://img.shields.io/badge/Manifest-V3-success?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Manifest V3">
   <img src="https://img.shields.io/badge/Google_AI_Studio-Gemini_3.8_Flash_TTS-orange?style=for-the-badge&logo=google" alt="Gemini 3.8 Flash TTS">
   <img src="https://img.shields.io/badge/Audio-24_kHz_PCM_WAV-purple?style=for-the-badge" alt="24kHz Audio">

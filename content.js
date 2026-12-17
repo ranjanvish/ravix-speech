@@ -5,7 +5,7 @@
  */
 (() => {
   if (window.__ravixAutonomousEngineLoaded) {
-    console.log('[RAVIX Speech Engine] Updating engine instance in place...');
+    return;
   }
   window.__ravixAutonomousEngineLoaded = true;
 
@@ -14,7 +14,7 @@
   let latestAudioData = null;
 
   window.addEventListener('message', ev => {
-    if (ev.data && ev.data.type === '__RAVIX_AUDIO_DATA__') {
+    if (ev.source === window && ev.origin === location.origin && ev.data && ev.data.type === '__RAVIX_AUDIO_DATA__') {
       const size = ev.data.size || 0;
       if (size > 50000) {
         console.log('[RAVIX Speech Engine] Intercepted master dialogue audio, bytes:', size);
@@ -26,41 +26,6 @@
       }
     }
   });
-
-  function injectMainWorldHook() {
-    try {
-      const script = document.createElement('script');
-      script.textContent = `
-        (() => {
-          if (window.__ravixAudioHookInstalled) return;
-          window.__ravixAudioHookInstalled = true;
-          const origCreate = URL.createObjectURL;
-          URL.createObjectURL = function(blob) {
-            const url = origCreate.call(URL, blob);
-            try {
-              if (blob && blob.size > 50000) {
-                const reader = new FileReader();
-                reader.onloadend = () => {
-                  window.postMessage({
-                    type: '__RAVIX_AUDIO_DATA__',
-                    url: url,
-                    base64: reader.result ? reader.result.split(',')[1] : null,
-                    size: blob.size
-                  }, '*');
-                };
-                reader.readAsDataURL(blob);
-              }
-            } catch(e) {}
-            return url;
-          };
-          console.log('[RAVIX Hook] URL.createObjectURL master audio interceptor active.');
-        })();
-      `;
-      (document.head || document.documentElement).appendChild(script);
-      script.remove();
-    } catch(e) {}
-  }
-  injectMainWorldHook();
 
   const delay = ms => new Promise(r => setTimeout(r, ms));
 
